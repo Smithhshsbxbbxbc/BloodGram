@@ -21,14 +21,16 @@ jobs:
           APP=/Applications/Xcode_$X.app
           [ -d "$APP" ] || APP=$(ls -d /Applications/Xcode_*.app | grep -v beta | sort -V | tail -1)
           sudo xcode-select -s "$APP"
-          echo "USE_BAZEL_VERSION=$(python3 -c "import json;print(json.load(open('tg/versions.json'))['bazel'].split(':')[0])")" >> $GITHUB_ENV
-          which bazelisk || brew install bazelisk
+          V=$(python3 -c "import json;print(json.load(open('tg/versions.json'))['bazel'].split(':')[0])")
+          curl -fL --retry 3 -o "$HOME/bazel" "https://github.com/bazelbuild/bazel/releases/download/$V/bazel-$V-darwin-arm64"
+          chmod +x "$HOME/bazel"
+          "$HOME/bazel" --version
       - name: Build
         run: |
           cd tg
           set -o pipefail
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
-          python3 -u build-system/Make/Make.py --bazel="$(which bazelisk)" --cacheDir="$HOME/bazel-cache" --overrideXcodeVersion build \
+          python3 -u build-system/Make/Make.py --bazel="$HOME/bazel" --cacheDir="$HOME/bazel-cache" --overrideXcodeVersion build \
             --configurationPath=build-system/appstore-configuration.json \
             --codesigningInformationPath=build-system/fake-codesigning \
             --buildNumber=100001 --configuration=release_arm64 2>&1 | tee ../build.log || {
@@ -46,5 +48,3 @@ jobs:
         with:
           name: build-log
           path: build.log
-
-          
