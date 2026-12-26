@@ -1,27 +1,234 @@
-name: Build BloodGram
+name: BloodGram v6
 on: workflow_dispatch
 jobs:
   ipa:
     runs-on: macos-26
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
-      - name: Check secrets
-        env:
-          ID: "36590443"
-          HASH: "401ed4b74b5d1d57feb7aa72c918e361"
+      - name: Write BloodGram files
         run: |
-          [[ "$ID" =~ ^[0-9]+$ ]] || { echo "::error::TG_API_ID пустой или это не число"; exit 1; }
-          [[ "$HASH" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::TG_API_HASH пустой или неверный (нужно 32 символа)"; exit 1; }
-      - name: Unzip
-        run: unzip -o BloodGram.zip -d mod
+          mkdir -p mod
+          cat > mod/patch.py <<'BG_END'
+          import datetime, json, os, plistlib, re, shutil, subprocess, sys, tempfile
+          from pathlib import Path
+          here, src = Path(__file__).resolve().parent, Path(sys.argv[1])
+
+          def edit(path, pattern, repl, required=True):
+              p = src / path
+              text, n = re.subn(pattern, repl, p.read_text())
+              print(f"{path}: {n}")
+              if required and not n:
+                  sys.exit(f"::error::Патч не подошёл: {path} / {pattern}")
+              p.write_text(text)
+
+          # 1. стиль текста
+          font = "submodules/Display/Source/Font.swift"
+          edit(font, r"UIFont\.systemFont\(", "BGFont.system(")
+          shutil.copy(here / "BGFont.swift", src / "submodules/Display/Source/BGFont.swift")
+          shutil.copy(here / "BloodGram.swift", src / "submodules/TelegramUI/Sources/BloodGram.swift")
+
+          # тестовые профили Telegram просрочены 30.10.2026: ставим новый срок и переподписываем
+          profiles = list((src / "build-system/fake-codesigning").rglob("*.mobileprovision"))
+          if not profiles:
+              sys.exit("::error::Не найдены тестовые профили")
+          with tempfile.TemporaryDirectory() as tmp:
+              key, crt, xml = f"{tmp}/k.pem", f"{tmp}/c.pem", f"{tmp}/p.plist"
+              subprocess.check_call(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
+                                     "-subj", "/CN=BloodGram", "-keyout", key, "-out", crt], stderr=subprocess.DEVNULL)
+              now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
+              for f in profiles:
+                  raw = f.read_bytes()
+                  data = plistlib.loads(raw[raw.index(b"<?xml"):raw.index(b"</plist>") + 8])
+                  data["CreationDate"] = now - datetime.timedelta(days=1)
+                  data["ExpirationDate"] = now + datetime.timedelta(days=365)
+                  data["TimeToLive"] = 366
+                  Path(xml).write_bytes(plistlib.dumps(data))
+                  subprocess.check_call(["openssl", "smime", "-sign", "-nodetach", "-binary", "-outform", "der",
+                                         "-signer", crt, "-inkey", key, "-in", xml, "-out", str(f)])
+          print("профилей обновлено:", len(profiles))
+
+          # 2. запуск BloodGram
+          edit("submodules/TelegramUI/Sources/AppDelegate.swift",
+               r"(func application\(_ application: UIApplication, didFinishLaunchingWithOptions[^{]*\{)", r"\1\n        BloodGram.install()")
+
+          # 3. цвета из BloodStore
+          total = 0
+          for f in (src / "submodules/TelegramPresentationData/Sources").glob("Default*Theme*.swift"):
+              dark = "Dark" in f.name
+              t = f.read_text()
+              colors = {"007aff": "8d1a2c", "0088ff": "8d1a2c", "007ee5": "8d1a2c"}
+              if dark:
+                  colors = {"007aff": "ff5a6e", "0088ff": "ff5a6e", "3e88f7": "ff5a6e", "0a84ff": "ff5a6e",
+                            "000000": "120709", "1c1c1d": "22101a", "1c1c1e": "22101a"}
+              for old, new in colors.items():
+                  t, n = re.subn(rf"(?i)0x{old}\b", "0x" + new, t)
+                  total += n
+              f.write_text(t)
+          print("цветов заменено:", total)
+          if not total:
+              print("::warning::Цвета тем не найдены")
+
+          # 4. имя
+          edit("Telegram/BUILD", r"(<key>CFBundleDisplayName</key>\s*<string>)Telegram(</string>)", r"\1BloodGram\2", required=False)
+
+          # 5. иконка
+          icon, root = here / "icon.png", src / "Telegram"
+          count = 0
+          for png in root.rglob("*.png"):
+              rel = str(png.relative_to(root))
+              if "BlueIcon" in rel or "AppIcon" in rel or "DefaultAppIcon" in rel:
+                  info = subprocess.check_output(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(png)], text=True)
+                  w, h = re.findall(r"pixel(?:Width|Height): (\d+)", info)
+                  subprocess.check_call(["sips", "-z", h, w, str(icon), "--out", str(png)], stdout=subprocess.DEVNULL)
+                  count += 1
+          for bundle in root.rglob("*.icon"):
+              if bundle.is_dir() and bundle.name in ("Telegram.icon", "AppIcon.icon"):
+                  (bundle / "Assets").mkdir(exist_ok=True)
+                  shutil.copy(icon, bundle / "Assets/bg.png")
+                  (bundle / "icon.json").write_text(json.dumps({"groups": [{"layers": [{"image-name": "bg.png", "name": "bg", "glass": False}]}], "fill": "automatic", "supported-platforms": {"squares": "shared"}}))
+                  count += 1
+          print("иконок заменено:", count)
+
+          # 6. ключи API
+          cfg = src / "build-system/appstore-configuration.json"
+          c = json.loads(cfg.read_text())
+          c["api_id"], c["api_hash"] = "36590443", "401ed4b74b5d1d57feb7aa72c918e361"
+          cfg.write_text(json.dumps(c))
+
+          # 7. ключи прямо в код: до компилятора значения из конфигурации доходят пустыми
+          api_id, api_hash = str(c["api_id"]), c["api_hash"]
+          bc = "submodules/BuildConfig/Sources/BuildConfig.m"
+          edit(bc, r"_apiId\s*=[^;\n]*APP_CONFIG_API_ID[^;\n]*;", f"_apiId = {api_id};")
+          edit(bc, r"APP_CONFIG_API_HASH", f'"{api_hash}"')
+          BG_END
+          cat > mod/BGFont.swift <<'BG_END'
+          import Foundation
+          import UIKit
+
+          public enum BGFont {
+              public static var style: Int { UserDefaults.standard.object(forKey: "bg_font") as? Int ?? 1 }
+              private static func apply(_ f: UIFont) -> UIFont {
+                  let designs: [UIFontDescriptor.SystemDesign] = [.default, .rounded, .serif, .monospaced]
+                  guard style > 0, style < designs.count,
+                        let d = f.fontDescriptor.withDesign(designs[style]) else { return f }
+                  return UIFont(descriptor: d, size: f.pointSize)
+              }
+              public static func system(ofSize s: CGFloat) -> UIFont { apply(UIFont.systemFont(ofSize: s)) }
+              public static func system(ofSize s: CGFloat, weight: UIFont.Weight) -> UIFont { apply(UIFont.systemFont(ofSize: s, weight: weight)) }
+              @available(iOS 16.0, *)
+              public static func system(ofSize s: CGFloat, weight: UIFont.Weight, width: UIFont.Width) -> UIFont { apply(UIFont.systemFont(ofSize: s, weight: weight, width: width)) }
+          }
+          BG_END
+          cat > mod/BloodGram.swift <<'BG_END'
+          import Foundation
+          import UIKit
+          import Display
+
+          @MainActor public final class BloodGram: NSObject {
+              public static let shared = BloodGram()
+              private weak var window: UIWindow?
+              private let channel = URL(string: "tg://resolve?domain=modvexxis")!
+
+              public static func install() {
+                  NotificationCenter.default.addObserver(shared, selector: #selector(windowReady(_:)), name: UIWindow.didBecomeKeyNotification, object: nil)
+                  let n = UserDefaults.standard.integer(forKey: "bg_launches") + 1
+                  UserDefaults.standard.set(n, forKey: "bg_launches")
+                  // со второго запуска: к этому времени вход уже выполнен
+                  if n >= 2 && !UserDefaults.standard.bool(forKey: "bg_asked") {
+                      DispatchQueue.main.asyncAfter(deadline: .now() + 4) { shared.askChannel() }
+                  }
+              }
+
+              @objc private func windowReady(_ n: Notification) {
+                  guard let w = n.object as? UIWindow else { return }
+                  if window == nil { window = w }
+                  guard !(w.gestureRecognizers ?? []).contains(where: { $0.name == "bg" }) else { return }
+                  let g = UILongPressGestureRecognizer(target: self, action: #selector(menu(_:)))
+                  g.numberOfTouchesRequired = 2
+                  g.name = "bg"
+                  g.cancelsTouchesInView = false
+                  w.addGestureRecognizer(g)
+              }
+
+              private func present(_ alert: UIAlertController) {
+                  var top = window?.rootViewController
+                  while let next = top?.presentedViewController { top = next }
+                  alert.view.tintColor = UIColor(red: 1, green: 0.35, blue: 0.43, alpha: 1)
+                  top?.present(alert, animated: true)
+              }
+
+              private func openChannel() {
+                  _ = UIApplication.shared.delegate?.application?(UIApplication.shared, open: channel, options: [:])
+              }
+
+              private func askChannel() {
+                  let a = UIAlertController(title: "BloodGram", message: "Открыть канал @modvexxis, чтобы подписаться?", preferredStyle: .alert)
+                  a.addAction(UIAlertAction(title: "Открыть канал", style: .default) { _ in UserDefaults.standard.set(true, forKey: "bg_asked"); self.openChannel() })
+                  a.addAction(UIAlertAction(title: "Нет", style: .cancel) { _ in UserDefaults.standard.set(true, forKey: "bg_asked") })
+                  present(a)
+              }
+
+              @objc private func menu(_ g: UILongPressGestureRecognizer) {
+                  guard g.state == .began else { return }
+                  let a = UIAlertController(title: "Настройки BloodGram", message: "Стиль текста (после перезапуска)", preferredStyle: .alert)
+                  for (i, name) in ["Обычный", "Округлый", "С засечками", "Моно"].enumerated() {
+                      a.addAction(UIAlertAction(title: (BGFont.style == i ? "✓ " : "") + name, style: .default) { _ in UserDefaults.standard.set(i, forKey: "bg_font") })
+                  }
+                  a.addAction(UIAlertAction(title: "Канал @modvexxis", style: .default) { _ in self.openChannel() })
+                  a.addAction(UIAlertAction(title: "Закрыть", style: .cancel))
+                  present(a)
+              }
+          }
+          BG_END
+          cat > mod/icon.py <<'BG_END'
+          from PIL import Image, ImageDraw
+          k = 4096 / 640
+          def bez(p0, p1, p2, p3):
+              return [tuple(((1-t)**3*p0[i] + 3*(1-t)**2*t*p1[i] + 3*(1-t)*t*t*p2[i] + t**3*p3[i]) * k for i in (0, 1)) for t in (j / 60 for j in range(61))]
+          segs = [((132,262),(230,218),(335,184),(438,159)), ((438,159),(470,151),(495,178),(487,209)),
+                  ((487,209),(462,313),(428,414),(386,507)), ((386,507),(372,542),(322,542),(310,507)),
+                  ((310,507),(298,472),(274,462),(256,466)), ((256,466),(238,470),(246,512),(222,512)),
+                  ((222,512),(198,512),(214,462),(196,440)), ((196,440),(176,414),(184,356),(140,338)),
+                  ((140,338),(98,328),(98,276),(132,262))]
+          im = Image.new("RGB", (4096, 4096), (0x8d, 0x1a, 0x2c)); d = ImageDraw.Draw(im)
+          d.polygon([q for s in segs for q in bez(*s)], fill=(0xff, 0xd6, 0xda))
+          d.ellipse([(209*k, 524*k), (235*k, 550*k)], fill=(0xff, 0xd6, 0xda))
+          im.resize((1024, 1024), Image.LANCZOS).save("mod/icon.png")
+          BG_END
+          cat > mod/verify.py <<'BG_END'
+          import datetime, hashlib, plistlib, re, subprocess, sys
+          from pathlib import Path
+          src = Path("tg")
+          now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+          certs = set()
+          for f in (src / "build-system/fake-codesigning").rglob("*.mobileprovision"):
+              # тем же инструментом Apple, которым профиль читает сборка
+              data = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", str(f)]))
+              if data["ExpirationDate"] < now:
+                  sys.exit(f"::error::Профиль всё ещё просрочен: {f.name}")
+              certs.update(data.get("DeveloperCertificates", []))
+              print("OK", f.name, data["ExpirationDate"])
+          text = (src / "submodules/BuildConfig/Sources/BuildConfig.m").read_text()
+          if not re.search(r"_apiId = \d+;", text) or "APP_CONFIG_API_HASH" in text:
+              sys.exit("::error::Ключи API не вписаны в BuildConfig.m")
+          found = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], text=True)
+          if not any(hashlib.sha1(c).hexdigest().upper() in found for c in certs):
+              print("::warning::Тестовый сертификат не найден среди действующих")
+              print(found)
+          print("Проверка пройдена")
+          BG_END
       - name: Telegram source
-        run: git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/TelegramMessenger/Telegram-iOS.git tg
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/TelegramMessenger/Telegram-iOS.git tg
       - name: Patch
-        env:
-          TG_API_ID: "36590443"
-          TG_API_HASH: "401ed4b74b5d1d57feb7aa72c918e361"
-        run: python3 mod/bloodgram/patch.py tg
+        run: |
+          python3 -m pip install --break-system-packages pillow
+          python3 mod/icon.py
+          python3 mod/patch.py tg
+      - name: Check before build
+        run: |
+          python3 tg/build-system/Make/ImportCertificates.py --path tg/build-system/fake-codesigning/certs
+          python3 mod/verify.py
       - name: Xcode and Bazel
         run: |
           X=$(python3 -c "import json;print(json.load(open('tg/versions.json'))['xcode'])")
@@ -31,21 +238,31 @@ jobs:
           V=$(python3 -c "import json;print(json.load(open('tg/versions.json'))['bazel'].split(':')[0])")
           curl -fL --retry 3 -o "$HOME/bazel" "https://github.com/bazelbuild/bazel/releases/download/$V/bazel-$V-darwin-arm64"
           chmod +x "$HOME/bazel"
-          "$HOME/bazel" --version
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/bazel-cache
+          key: bazel-${{ github.run_id }}
+          restore-keys: bazel-
       - name: Build
         run: |
           cd tg
           set -o pipefail
-          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
-          python3 -u build-system/Make/Make.py --bazel="$HOME/bazel" --cacheDir="$HOME/bazel-cache" --overrideXcodeVersion build \
+          KEEP=""
+          python3 build-system/Make/Make.py build --help | grep -q -- --continueOnError && KEEP=--continueOnError
+          python3 -u build-system/Make/Make.py --bazel="$HOME/bazel" --cacheDir="$HOME/bazel-cache" --overrideXcodeVersion build $KEEP \
             --configurationPath=build-system/appstore-configuration.json \
             --codesigningInformationPath=build-system/fake-codesigning \
             --buildNumber=100001 --configuration=release_arm64 2>&1 | tee ../build.log || {
-              grep -E "error:|ERROR:" ../build.log | sort -u | head -10 | sed 's/^/::error::/'
+              grep -E "error:|^ERROR:" ../build.log | sort -u | head -30 | sed 's/^/::error::/'
               exit 1
             }
           IPA=$(find -L bazel-bin bazel-out -name Telegram.ipa 2>/dev/null | head -1)
           cp "$IPA" ../BloodGram.ipa
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: ~/bazel-cache
+          key: bazel-${{ github.run_id }}
       - uses: actions/upload-artifact@v4
         with:
           name: BloodGram-IPA
@@ -55,3 +272,4 @@ jobs:
         with:
           name: build-log
           path: build.log
+          if-no-files-found: ignore
