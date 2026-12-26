@@ -6,14 +6,21 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
+      - name: Check secrets
+        env:
+          ID: "36590443"
+          HASH: "401ed4b74b5d1d57feb7aa72c918e361"
+        run: |
+          [[ "$ID" =~ ^[0-9]+$ ]] || { echo "::error::TG_API_ID пустой или это не число"; exit 1; }
+          [[ "$HASH" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::TG_API_HASH пустой или неверный (нужно 32 символа)"; exit 1; }
       - name: Unzip
         run: unzip -o BloodGram.zip -d mod
       - name: Telegram source
         run: git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/TelegramMessenger/Telegram-iOS.git tg
       - name: Patch
         env:
-          TG_API_ID: ${{ secrets.TG_API_ID }}
-          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_API_ID: "36590443"
+          TG_API_HASH: "401ed4b74b5d1d57feb7aa72c918e361"
         run: python3 mod/bloodgram/patch.py tg
       - name: Xcode and Bazel
         run: |
