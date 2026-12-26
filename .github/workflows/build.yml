@@ -1,0 +1,48 @@
+name: Build BloodGram
+on: workflow_dispatch
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip
+        run: unzip -o BloodGram.zip -d mod
+      - name: Telegram source
+        run: git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/TelegramMessenger/Telegram-iOS.git tg
+      - name: Patch
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: python3 mod/bloodgram/patch.py tg
+      - name: Xcode and Bazel
+        run: |
+          X=$(python3 -c "import json;print(json.load(open('tg/versions.json'))['xcode'])")
+          APP=/Applications/Xcode_$X.app
+          [ -d "$APP" ] || APP=$(ls -d /Applications/Xcode_*.app | grep -v beta | sort -V | tail -1)
+          sudo xcode-select -s "$APP"
+          echo "USE_BAZEL_VERSION=$(python3 -c "import json;print(json.load(open('tg/versions.json'))['bazel'].split(':')[0])")" >> $GITHUB_ENV
+          which bazelisk || brew install bazelisk
+      - name: Build
+        run: |
+          cd tg
+          set -o pipefail
+          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+          python3 -u build-system/Make/Make.py --bazel="$(which bazelisk)" --cacheDir="$HOME/bazel-cache" --overrideXcodeVersion build \
+            --configurationPath=build-system/appstore-configuration.json \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --buildNumber=100001 --configuration=release_arm64 2>&1 | tee ../build.log || {
+              grep -E "error:|ERROR:" ../build.log | sort -u | head -10 | sed 's/^/::error::/'
+              exit 1
+            }
+          IPA=$(find -L bazel-bin bazel-out -name Telegram.ipa 2>/dev/null | head -1)
+          cp "$IPA" ../BloodGram.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BloodGram-IPA
+          path: BloodGram.ipa
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
