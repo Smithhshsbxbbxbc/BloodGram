@@ -1,4 +1,4 @@
-name: BloodGram v6
+name: BloodGram v7
 on: workflow_dispatch
 jobs:
   ipa:
@@ -100,6 +100,34 @@ jobs:
           bc = "submodules/BuildConfig/Sources/BuildConfig.m"
           edit(bc, r"_apiId\s*=[^;\n]*APP_CONFIG_API_ID[^;\n]*;", f"_apiId = {api_id};")
           edit(bc, r"APP_CONFIG_API_HASH", f'"{api_hash}"')
+
+          # 8. в Xcode 26 нет API из iOS 27: убираем такие ветки во всех файлах
+          def closing(text, start):
+              depth = 0
+              for i in range(start, len(text)):
+                  depth += {"{": 1, "}": -1}.get(text[i], 0)
+                  if depth == 0:
+                      return i
+              sys.exit("::error::Не найдена закрывающая скобка")
+
+          new_api = re.compile(r"\bif\s+#available\(\s*iOS\s+27[^)]*\)[^{\n]*\{")
+          removed = 0
+          for f in (src / "submodules").rglob("*.swift"):
+              t = f.read_text(errors="surrogateescape")
+              while (m := new_api.search(t)):
+                  end = closing(t, m.end() - 1) + 1
+                  other = re.compile(r"\s*else\s*").match(t, end)
+                  keep = ""
+                  if other and t[other.end():other.end() + 1] == "{":
+                      end = closing(t, other.end()) + 1
+                      keep = "do " + t[other.end():end]
+                  elif other:
+                      end = other.end()  # else if: остаётся следующее условие
+                  t = t[:m.start()] + keep + t[end:]
+                  removed += 1
+                  f.write_text(t, errors="surrogateescape")
+                  print("iOS 27 убрано:", f.relative_to(src))
+          print("веток iOS 27 убрано:", removed)
           BG_END
           cat > mod/BGFont.swift <<'BG_END'
           import Foundation
